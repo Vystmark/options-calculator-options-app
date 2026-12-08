@@ -359,6 +359,71 @@
     if (!r.ok) throw new Error('Tradier returned an error (' + r.status + ').');
     parseTradierChain(await r.json(), ch, exp); ch.loadedExps.add(exp);
   }
+  /* Google Finance: real-time stock prices from the user's Google Sheet (GOOGLEFINANCE formulas),
+     read through Google's public query endpoint. The sheet must be shared "Anyone with the link: Viewer". */
+  /** Pull the sheet id out of a Google Sheets link, or accept a bare id. */
+  function sheetIdFrom(text) {
+    const t = String(text || '').trim(); if (!t) return null;
+    const m = /\/spreadsheets\/d\/([A-Za-z0-9_-]{20,})/.exec(t); if (m) return m[1];
+    return /^[A-Za-z0-9_-]{20,}$/.test(t) ? t : null;
+  }
+  function sheetUrl(id) { return 'https://docs.google.com/spreadsheets/d/' + id + '/gviz/tq?tqx=out:csv&headers=1&_=' + Math.floor(Date.now() / 15000); }
+  /** Minimal CSV parser (quoted fields, doubled quotes, commas and newlines inside quotes). */
+  function parseCsv(text) {
+    const rows = []; let row = [], f = '', q = false;
+    for (let i = 0; i < text.length; i++) {
+      const c = text[i];
+      if (q) { if (c === '"') { if (text[i + 1] === '"') { f += '"'; i++; } else q = false; } else f += c; }
+      else if (c === '"') q = true;
+      else if (c === ',') { row.push(f); f = ''; }
+      else if (c === '\n' || c === '\r') { if (c === '\r' && text[i + 1] === '\n') i++; row.push(f); rows.push(row); row = []; f = ''; }
+      else f += c;
+    }
+    if (f !== '' || row.length) { row.push(f); rows.push(row); }
+    return rows;
+  }
+  /** New York wall-clock 'YYYY-MM-DD HH:MM:SS' → Date (handles daylight saving). */
+  function fromNewYork(str) {
+    const m = /^(\d{4})-(\d{2})-(\d{2})[ T](\d{2}):(\d{2})(?::(\d{2}))?$/.exec(String(str || '').trim()); if (!m) return null;
+    const asUtc = Date.UTC(+m[1], m[2] - 1, +m[3], +m[4], +m[5], +(m[6] || 0));
+    let guess = asUtc + 5 * 3600e3;                    // EST first, then correct with the real offset
+    for (let k = 0; k < 2; k++) {
+      const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', hourCycle: 'h23', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit' }).formatToParts(new Date(guess)).map(x => [x.type, x.value]));
+      const shown = Date.UTC(+p.year, p.month - 1, +p.day, +p.hour, +p.minute, +p.second);
+      guess += asUtc - shown;
+    }
+    return new Date(guess);
+  }
+  /** Sheet CSV → Map SYMBOL → { price, change, changePct, prevClose, tradeTime(Date|null), delay } */
+  function parseGoogleSheet(text) {
+    const rows = parseCsv(String(text || '')); if (!rows.length) throw new Error('The Google Sheet is empty.');
+    const head = rows[0].map(h => h.trim().toLowerCase());
+    const col = name => head.findIndex(h => h === name || h.startsWith(name));
+    const ci = { sym: col('symbol'), price: col('price'), chg: head.findIndex(h => h === 'change'), pct: col('change %'), prev: col('previous close'), time: col('last trade'), delay: col('delay') };
+    if (ci.sym < 0 || ci.price < 0) throw new Error('The Google Sheet needs "Symbol" and "Price" columns.');
+    const map = new Map();
+    for (const r of rows.slice(1)) {
+      const sym = String(r[ci.sym] || '').trim().toUpperCase(), price = num(r[ci.price]);
+      if (!sym || !(price > 0)) continue;
+      map.set(sym, { price, change: ci.chg >= 0 ? num(r[ci.chg]) : null, changePct: ci.pct >= 0 ? num(r[ci.pct]) : null, prevClose: ci.prev >= 0 ? num(r[ci.prev]) : null, tradeTime: ci.time >= 0 ? fromNewYork(r[ci.time]) : null, delay: ci.delay >= 0 ? num(r[ci.delay]) : null });
+    }
+    return map;
+  }
+  async function fetchGoogleSheet(id, fetchFn) {
+    let r;
+    try { r = await fetchFn(sheetUrl(id), { cache: 'no-store' }); }
+    catch (e) { const err = new Error('sheet-unreadable'); err.code = 'SHEET_UNREADABLE'; throw err; } // private sheets redirect to a sign-in page the browser blocks
+    if (!r.ok) { const err = new Error('sheet-unreadable'); err.code = 'SHEET_UNREADABLE'; throw err; }
+    const t = await r.text();
+    if (/^\s*</.test(t)) { const err = new Error('sheet-unreadable'); err.code = 'SHEET_UNREADABLE'; throw err; }
+    return parseGoogleSheet(t);
+  }
+  /** Re-anchor a delayed option quote to a newer stock price: the volatility implied by the quote at the
+   *  stock price it was taken at, repriced at the new stock price. Returns {price, iv} or null. */
+  function adjustQuote(type, mid, quoteSpot, newSpot, K, T, r, q) {
+    const iv = impliedVol(type, mid, quoteSpot, K, T, r, q); if (!iv) return null;
+    return { price: bs(type, newSpot, K, T, r, q, iv).price, iv };
+  }
   function chainStrikes(ch, exp) {
     const s = new Set(); for (const k of ch.quotes.keys()) { const [e, , st] = k.split('|'); if (e === exp) s.add(+st); }
     return [...s].sort((a, b) => a - b);
@@ -374,7 +439,7 @@
     N, bs, impliedVol, closeOf, isoOf, addDays, daysBetween, monthlyExpirations, syntheticStrikes, YEAR_MS,
     STRATEGIES, GROUPS, buildLegs, analyze,
     parseOcc, parseCboe, repoFromLocation, robotUrl, parseRobot, fetchRobot, fetchRobotIndex, parseTradierQuote, parseTradierChain, fetchTradier, fetchTradierExpiry, emptyChain,
-    chainStrikes, chainQuote, mid, qkey
+    chainStrikes, chainQuote, mid, qkey, sheetIdFrom, sheetUrl, parseCsv, fromNewYork, parseGoogleSheet, fetchGoogleSheet, adjustQuote
   };
   if (typeof module !== 'undefined' && module.exports) module.exports = api; else root.OptEngine = api;
 })(typeof window !== 'undefined' ? window : globalThis);

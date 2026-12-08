@@ -203,6 +203,12 @@ canvas{display:block;width:100%;height:340px;touch-action:pan-y}
       <label class="check" style="align-self:end;padding-bottom:6px"><input type="checkbox" id="sandbox"> Sandbox token (delayed data)</label>
     </div>
     <p class="note" id="tokenNote">Any symbol, on demand. A free developer account at developer.tradier.com gives a sandbox token (15-minute delay); a Tradier brokerage account gives real-time data. The token is saved only in this browser and sent only to Tradier.</p>
+    <h2>Real-time stock price</h2>
+    <div class="fields">
+      <label class="field" style="flex:1 1 320px">Google Sheet with Google Finance prices<input id="sheet" autocomplete="off" spellcheck="false" placeholder="Paste the Google Sheet's link"></label>
+    </div>
+    <p class="note">The app uses the Google Finance price whenever it is newer than the option quotes, and adjusts option prices to it. The sheet must be shared as "Anyone with the link: Viewer". Clear the box to turn it off.</p>
+    <h2>Pricing assumptions</h2>
     <div class="fields">
       <label class="field" style="width:130px">Risk-free rate %<input id="rate" class="num" type="number" step="0.05" min="0" value="3.60"></label>
       <label class="field" style="width:130px">Dividend yield %<input id="divy" class="num" type="number" step="0.05" min="0" value="0"></label>
@@ -284,19 +290,20 @@ const E = window.OptEngine, $ = id => document.getElementById(id);
 const DAY = 864e5;
 
 /* ---------------- state ---------------- */
+const DEFAULT_SHEET = 'https://docs.google.com/spreadsheets/d/1BvzeoX2zPf7-Pu_Sr3eyLcYmR_LBnpKwiQrVCzcYd5I/edit';  // Google Finance prices (GOOGLEFINANCE)
 const S = {
-  src:null, repo:'', token:'', sandbox:false, auto:true, r:0.036, q:0, defIv:0.30,
+  src:null, repo:'', sheet:DEFAULT_SHEET, token:'', sandbox:false, auto:true, r:0.036, q:0, defIv:0.30,
   sym:'AAPL', spot:255, chain:null, chg:null, asOf:null,
   front:null, back:null, qty:1, strat:'long_call', legs:[], modified:false,
   day:0, ivs:0, tab:'All', search:''
 };
 const LS = 'optcalc.v2';
-try { const s = JSON.parse(localStorage.getItem(LS) || 'null'); if (s) for (const k of ['src','repo','token','sandbox','auto','r','q','defIv','sym','spot','qty','strat']) if (s[k] !== undefined) S[k] = s[k]; } catch (e) {}
+try { const s = JSON.parse(localStorage.getItem(LS) || 'null'); if (s) for (const k of ['src','repo','sheet','token','sandbox','auto','r','q','defIv','sym','spot','qty','strat']) if (s[k] !== undefined) S[k] = s[k]; } catch (e) {}
 const PAGES_REPO = E.repoFromLocation(location);
 if (!S.repo && PAGES_REPO) S.repo = PAGES_REPO;
 if (S.src === 'cboe' || !S.src) S.src = (PAGES_REPO || S.repo) ? 'robot' : 'manual'; // direct Cboe access is blocked by browsers
-S.watch = [];
-function save(){ try { const o = {}; for (const k of ['src','repo','token','sandbox','auto','r','q','defIv','sym','spot','qty','strat']) o[k] = S[k]; localStorage.setItem(LS, JSON.stringify(o)); } catch (e) {} }
+S.watch = []; S.gmap = null; S.gErr = null; S.quoteSpot = null; S.spotSrc = 'manual'; S.prevClose = null; S.gRow = null;
+function save(){ try { const o = {}; for (const k of ['src','repo','sheet','token','sandbox','auto','r','q','defIv','sym','spot','qty','strat']) o[k] = S[k]; localStorage.setItem(LS, JSON.stringify(o)); } catch (e) {} }
 
 /* ---------------- formatting ---------------- */
 const money = (x, dp = 0) => (x < 0 ? '−$' : '$') + Math.abs(x).toLocaleString('en-US', { minimumFractionDigits: dp, maximumFractionDigits: dp });
@@ -349,7 +356,14 @@ function priceLeg(l) {
   if (l.src === 'user') { const iv = E.impliedVol(l.t, l.price, S.spot, l.k, yearsTo(l.exp), S.r, S.q); if (iv) l.iv = iv; return l; }
   const m = E.mid(qt);
   if (m != null) {
-    l.price = m; l.src = 'mid';
+    // Delayed option quote but a newer stock price: keep the volatility the quote implied at the stock price it was
+    // taken at, and reprice the option at the current stock price.
+    const qs = S.quoteSpot;
+    if (qs > 0 && Math.abs(S.spot - qs) > 1e-9) {
+      const a = E.adjustQuote(l.t, m, qs, S.spot, l.k, yearsTo(l.exp), S.r, S.q);
+      if (a) { l.price = a.price; l.iv = a.iv; l.src = 'adj'; l.quoteMid = m; return l; }
+    }
+    l.price = m; l.src = 'mid'; l.quoteMid = m;
     // volatility implied by the market mid with this app's own model, so P/L today at the current price is exactly zero
     l.iv = E.impliedVol(l.t, m, S.spot, l.k, yearsTo(l.exp), S.r, S.q) || ((qt.iv > 0.01 && qt.iv < 5) ? qt.iv : atmIv(l.exp));
   } else {
@@ -375,8 +389,8 @@ function setMsg(text, err) { const m = $('msg'); m.hidden = !text; m.textContent
 const userErr = t => Object.assign(new Error(t), { user: true });
 const SRC_NAME = { robot: 'GitHub (your quote robot)', tradier: 'Tradier' };
 async function loadWatchlist() {
-  if (S.src !== 'robot' || !S.repo) { S.watch = []; renderChips(); return; }
-  try { const idx = await E.fetchRobotIndex(S.repo, fetch.bind(window)); S.watch = idx ? idx.symbols : []; S.robotIdx = idx; } catch (e) { S.watch = []; }
+  if (S.src !== 'robot' || !S.repo) { S.watch = []; S.gmap = null; S.gErr = null; S.quoteSpot = null; S.spotSrc = 'manual'; S.prevClose = null; S.gRow = null; renderChips(); return; }
+  try { const idx = await E.fetchRobotIndex(S.repo, fetch.bind(window)); S.watch = idx ? idx.symbols : []; S.robotIdx = idx; } catch (e) { S.watch = []; S.gmap = null; S.gErr = null; S.quoteSpot = null; S.spotSrc = 'manual'; S.prevClose = null; S.gRow = null; }
   renderChips();
 }
 function renderChips() {
@@ -387,11 +401,16 @@ async function loadLive(opts = {}) {
   const sym = $('sym').value.trim().toUpperCase().replace(/[^A-Z0-9._]/g, '');
   if (!sym) { setMsg('Enter a stock symbol.', true); return; }
   S.sym = sym; $('sym').value = sym;
-  if (S.src === 'manual') { S.chain = null; S.chg = null; S.asOf = null; setMsg(''); if (!opts.quiet) { rebuild(); } renderAll(); save(); return; }
+  if (S.src === 'manual') {
+    S.chain = null; S.quoteSpot = null; await refreshGoogle(); chooseSpot(); setMsg(googleNote());
+    if (opts.quiet || opts.keepLegs) repriceAll(); else rebuild();
+    renderAll(); save(); schedule(); return;
+  }
   if (S.src === 'tradier' && !S.token) { setMsg('Add your Tradier API token in Settings, or switch the price source.', true); openSettings(true); return; }
   if (S.src === 'robot' && !S.repo) { setMsg('Enter the GitHub repository that runs your quote robot in Settings (for example yourname/options-calculator).', true); openSettings(true); return; }
   if (busy) return; busy = true; $('loadBtn').disabled = true; $('loadBtn').textContent = 'Loading…';
   const sameSym = S.chain && S.chain.symbol === sym;
+  const gReady = refreshGoogle();
   try {
     let ch;
     if (S.src === 'robot') {
@@ -410,15 +429,16 @@ async function loadLive(opts = {}) {
       if (!want) { const f = pickFront(ch.expirations.filter(e => E.closeOf(e) > new Date())), b = pickBack(ch.expirations, f); for (const e of [f, b]) if (!ch.loadedExps.has(e)) await E.fetchTradierExpiry(ch, e, S.token, S.sandbox, fetch.bind(window)); }
     }
     if (!(ch.price > 0)) throw new Error('No current price came back for ' + sym + '.');
-    S.chain = ch; S.spot = ch.price; S.chg = ch.change; S.asOf = ch.asOf;
-    if (!ch.expirations.length) setMsg(sym + ' has no listed options. Showing stock price only; option prices use the model.', true); else setMsg(staleNote());
+    await gReady;
+    S.chain = ch; S.quoteSpot = ch.price; chooseSpot();
+    if (!ch.expirations.length) setMsg(sym + ' has no listed options. Showing stock price only; option prices use the model.', true); else setMsg([staleNote(), googleNote()].filter(Boolean).join(' '));
     if (sameSym && opts.keepLegs) repriceAll(); else rebuild();
     renderAll(); save();
   } catch (err) {
     const blocked = !err.user && (err instanceof TypeError || /fetch|network|load failed/i.test(err.message));
     if (opts.quiet && sameSym) { renderFeed(); return; } // keep showing the last good quotes during background refreshes
     setMsg((blocked ? `Couldn't reach ${SRC_NAME[S.src]}. Check your internet connection.` : err.message) + ' Meanwhile you can type the stock price to work with model prices.', true);
-    if (!sameSym) { S.chain = null; S.chg = null; S.asOf = null; rebuild(); renderAll(); }
+    if (!sameSym) { await gReady; S.chain = null; S.quoteSpot = null; chooseSpot(); rebuild(); renderAll(); }
   } finally { busy = false; $('loadBtn').disabled = false; $('loadBtn').textContent = 'Load'; renderChips(); }
 }
 function nyParts(d) { const p = Object.fromEntries(new Intl.DateTimeFormat('en-US', { timeZone: 'America/New_York', weekday: 'short', hour: 'numeric', minute: 'numeric', hour12: false }).formatToParts(d).map(x => [x.type, x.value])); return { wd: p.weekday, mins: (+p.hour % 24) * 60 + +p.minute }; }
@@ -430,9 +450,35 @@ function staleNote() {
   if (!marketOpen(new Date()) || age < 35) return '';
   return `These quotes are ${age >= 120 ? Math.round(age / 60) + ' hours' : age + ' minutes'} old. GitHub sometimes runs the quote robot late; if this persists, open the Actions tab in your repository to check it.`;
 }
+const sheetOn = () => !!E.sheetIdFrom(S.sheet);
+async function refreshGoogle() {
+  const id = E.sheetIdFrom(S.sheet); if (!id) { S.gmap = null; S.gErr = null; return; }
+  try { S.gmap = await E.fetchGoogleSheet(id, fetch.bind(window)); S.gErr = null; }
+  catch (e) { S.gErr = e.code === 'SHEET_UNREADABLE' ? 'unreadable' : 'network'; } // keep the last good prices
+}
+/** Stock price: Google Finance when the sheet has the symbol and its price is at least as new as the option quotes. */
+function chooseSpot() {
+  const g = S.gmap ? S.gmap.get(S.sym) : null; S.gRow = g || null;
+  const chainTime = S.chain && S.chain.asOf && !isNaN(S.chain.asOf) ? +S.chain.asOf : 0;
+  if (g && (!S.chain || !g.tradeTime || +g.tradeTime >= chainTime)) { S.spot = g.price; S.chg = g.change; S.prevClose = g.prevClose; S.asOf = g.tradeTime; S.spotSrc = 'google'; return; }
+  if (S.chain) { S.spot = S.chain.price; S.chg = S.chain.change; S.prevClose = S.chain.prevClose; S.asOf = S.chain.asOf; S.spotSrc = 'chain'; return; }
+  S.spotSrc = 'manual'; S.chg = null; S.asOf = null; S.prevClose = null;
+}
+function googleNote() {
+  if (!sheetOn()) return '';
+  if (S.gErr === 'unreadable') return 'Couldn\'t read your Google Sheet. In Google Sheets, click Share and set General access to "Anyone with the link" (Viewer).';
+  if (!S.gmap) return '';
+  const g = S.gRow;
+  if (!g) return `${S.sym} isn't in your Google Sheet, so its stock price comes from the option quotes. Add it in column A of the sheet to use its Google Finance price.`;
+  if (S.spotSrc === 'google' && g.tradeTime && marketOpen(new Date())) {
+    const age = Math.round((Date.now() - g.tradeTime) / 60000);
+    if (age >= 20) return `Google Finance last updated ${S.sym} ${age} minutes ago. Google refreshes the sheet on its own schedule and right away when you open it, so opening the sheet in Google Sheets brings the price up to date.`;
+  }
+  return '';
+}
 function schedule() {
   clearInterval(timer);
-  if (S.src !== 'manual' && S.auto) timer = setInterval(() => { if (!document.hidden && S.chain) loadLive({ keepLegs: true, quiet: true }); }, 60000);
+  if (S.auto && (S.src !== 'manual' || sheetOn())) timer = setInterval(() => { if (!document.hidden && (S.chain || S.spotSrc === 'google' || (S.src === 'manual' && sheetOn()))) loadLive({ keepLegs: true, quiet: true }); }, 60000);
 }
 async function ensureExpiry(exp) { // Tradier loads one expiration at a time
   if (S.src !== 'tradier' || !S.chain || !S.chain.loadedExps || S.chain.loadedExps.has(exp) || !S.chain.expirations.includes(exp)) return;
@@ -483,7 +529,8 @@ function renderLegs() {
     const spread = l.bid != null && l.ask != null ? `<span>Bid/ask <b>${l.bid.toFixed(2)} / ${l.ask.toFixed(2)}</b></span>` : '';
     const oi = l.oi != null ? `<span>Open int. <b>${l.oi.toLocaleString('en-US')}</b></span>` : '';
     const g = isS ? null : E.bs(l.t, S.spot, l.k, yearsTo(l.exp), S.r, S.q, l.iv);
-    const tag = isS ? '' : `<span class="srcTag ${l.src === 'mid' ? 'mid' : l.src === 'user' ? 'user' : 'model'}">${l.src === 'mid' ? 'Live mid' : l.src === 'user' ? 'Your price' : 'Model'}</span>`;
+    const tag = isS ? '' : `<span class="srcTag ${l.src === 'mid' || l.src === 'adj' ? 'mid' : l.src === 'user' ? 'user' : 'model'}" title="${l.src === 'adj' ? 'Option quote adjusted to the current stock price' : ''}">${l.src === 'mid' ? 'Live mid' : l.src === 'adj' ? 'Live est.' : l.src === 'user' ? 'Your price' : 'Model'}</span>`;
+    const adjNote = l.src === 'adj' ? `<span>Quote mid <b>${l.quoteMid.toFixed(2)}</b> at stock <b>$${S.quoteSpot.toFixed(2)}</b></span>` : '';
     return `<div class="leg" data-i="${i}">
       <div class="leg-top">
         <span class="seg"><button type="button" class="buy" data-act="side" data-v="1" aria-pressed="${l.s > 0}">Buy</button><button type="button" class="sell" data-act="side" data-v="-1" aria-pressed="${l.s < 0}">Sell</button></span>
@@ -499,7 +546,7 @@ function renderLegs() {
         <label>Price<input class="num" data-f="price" type="number" step="0.01" min="0" value="${l.price.toFixed(2)}"></label>
         <label>IV %<input class="num" data-f="iv" type="number" step="0.1" min="0.5" value="${(l.iv * 100).toFixed(1)}"></label>
       </div>
-      <div class="leg-meta">${spread}<span>Delta <b>${(l.s * g.delta).toFixed(2)}</b></span>${oi}<span class="mono">${esc(occ(l))}</span></div>`}
+      <div class="leg-meta">${spread}${adjNote}<span>Delta <b>${(l.s * g.delta).toFixed(2)}</b></span>${oi}<span class="mono">${esc(occ(l))}</span></div>`}
     </div>`;
   }).join('');
   const dl = [...lists].map(e => `<datalist id="ks-${e}">${strikesFor(e).map(k => `<option value="${k}">`).join('')}</datalist>`).join('');
@@ -638,16 +685,17 @@ function nice(r) { const p = Math.pow(10, Math.floor(Math.log10(r))), f = r / p;
 
 /* ---------------- feed status ---------------- */
 function renderFeed() {
-  const f = $('feed'), live = !!S.chain;
-  const stale = live && !!staleNote();
-  f.className = 'feed' + (live ? (stale ? ' stale' : S.chain.delayed ? ' delayed' : ' live') : '');
-  $('feedText').textContent = live ? (S.chain.delayed ? `${S.chain.source} · 15-min delay` : `${S.chain.source} · live`) : (S.src === 'manual' ? 'Manual prices' : 'Not connected');
+  const g = S.spotSrc === 'google', live = !!S.chain || g;
+  const stale = !!S.chain && !!staleNote();
+  const optTxt = S.chain ? (S.chain.delayed ? `${S.chain.source.replace(' delayed quotes', '')} options · 15-min delay` : `${S.chain.source} options · live`) : 'model options';
+  $('feed').className = 'feed' + (live ? (stale ? ' stale' : g || (S.chain && !S.chain.delayed) ? ' live' : ' delayed') : '');
+  $('feedText').textContent = g ? `Google Finance price · ${optTxt}` : S.chain ? (S.chain.delayed ? `${S.chain.source} · 15-min delay` : `${S.chain.source} · live`) : (S.src === 'manual' ? 'Manual prices' : 'Not connected');
   $('refreshBtn').hidden = !live;
   $('spot').value = (+S.spot).toFixed(2);
   const c = $('chg');
-  if (live && S.chg != null) { const pct = S.chain.prevClose ? S.chg / S.chain.prevClose * 100 : null; c.textContent = (S.chg >= 0 ? '+' : '−') + Math.abs(S.chg).toFixed(2) + (pct != null ? ` (${pct >= 0 ? '+' : '−'}${Math.abs(pct).toFixed(2)}%)` : ''); c.className = 'chg ' + (S.chg >= 0 ? 'pos' : 'neg'); } else { c.textContent = ''; }
-  $('asof').textContent = live && S.asOf && !isNaN(S.asOf) ? 'Last trade ' + S.asOf.toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' ET' : (live ? '' : 'Example values until you load a symbol');
-  $('attrib').textContent = live ? `Quote data: ${S.chain.source}${S.chain.delayed ? ', delayed at least 15 minutes' : ''}. Verify prices with your broker before trading.` : '';
+  if (live && S.chg != null) { const pct = S.prevClose ? S.chg / S.prevClose * 100 : null; c.textContent = (S.chg >= 0 ? '+' : '−') + Math.abs(S.chg).toFixed(2) + (pct != null ? ` (${pct >= 0 ? '+' : '−'}${Math.abs(pct).toFixed(2)}%)` : ''); c.className = 'chg ' + (S.chg >= 0 ? 'pos' : 'neg'); } else { c.textContent = ''; }
+  $('asof').textContent = live && S.asOf && !isNaN(S.asOf) ? 'Last trade ' + S.asOf.toLocaleString('en-US', { timeZone: 'America/New_York', month: 'short', day: 'numeric', hour: 'numeric', minute: '2-digit' }) + ' ET' + (g ? ' · Google Finance' : '') : (live ? '' : 'Example values until you load a symbol');
+  $('attrib').textContent = live ? [g ? 'Stock price: Google Finance (for personal use).' : '', S.chain ? `Option quotes: ${S.chain.source}${S.chain.delayed ? ', delayed at least 15 minutes' : ''}${g && S.legs.some(l => l.src === 'adj') ? '; "Live est." prices are those quotes adjusted to the current stock price' : ''}.` : '', 'Verify prices with your broker before trading.'].filter(Boolean).join(' ') : '';
 }
 function renderAll() { renderFeed(); renderShelf(); renderSetup(); renderLegs(); renderResults(); }
 
@@ -659,12 +707,13 @@ function syncSettings() {
   $('rate').value = (S.r * 100).toFixed(2); $('divy').value = (S.q * 100).toFixed(2); $('defIv').value = (S.defIv * 100).toFixed(1);
   $('tradierFields').hidden = $('tokenNote').hidden = S.src !== 'tradier';
   $('robotFields').hidden = $('robotNote').hidden = S.src !== 'robot';
-  $('repo').value = S.repo;
+  $('repo').value = S.repo; $('sheet').value = S.sheet || '';
 }
 
 /* ---------------- events ---------------- */
 $('settingsBtn').addEventListener('click', () => openSettings());
 document.querySelectorAll('input[name="src"]').forEach(r => r.addEventListener('change', () => { S.src = r.value; S.chain = null; syncSettings(); save(); schedule(); loadWatchlist(); loadLive(); }));
+$('sheet').addEventListener('change', () => { S.sheet = $('sheet').value.trim(); if (S.sheet && !sheetOn()) { setMsg('That doesn\'t look like a Google Sheets link. Copy it from the browser\'s address bar while the sheet is open.', true); return; } if (!sheetOn()) { S.gmap = null; S.gErr = null; } save(); schedule(); loadLive({ keepLegs: true }); });
 $('repo').addEventListener('change', () => { S.repo = $('repo').value.trim().replace(/^https?:\/\/github\.com\//i, '').replace(/\/+$/, ''); $('repo').value = S.repo; save(); loadWatchlist(); loadLive(); });
 $('chips').addEventListener('click', ev => { const b = ev.target.closest('[data-sym]'); if (b) { $('sym').value = b.dataset.sym; loadLive(); } });
 $('token').addEventListener('change', () => { S.token = $('token').value.trim(); save(); if (S.src === 'tradier' && S.token) loadLive(); });
@@ -673,7 +722,7 @@ $('auto').addEventListener('change', () => { S.auto = $('auto').checked; save();
 [['rate', 'r'], ['divy', 'q'], ['defIv', 'defIv']].forEach(([id, k]) => $(id).addEventListener('change', () => { const v = parseFloat($(id).value); if (v >= 0 && (k !== 'defIv' || v >= 1)) { S[k] = v / 100; repriceAll(); renderLegs(); renderResults(); save(); } }));
 $('symForm').addEventListener('submit', ev => { ev.preventDefault(); loadLive(); });
 $('refreshBtn').addEventListener('click', () => loadLive({ keepLegs: true }));
-$('spot').addEventListener('change', () => { const v = parseFloat($('spot').value); if (v > 0) { S.spot = v; if (S.chain) setMsg('Using your price. Option quotes are from the last load; Refresh brings back the live price.'); repriceAll(); renderLegs(); renderResults(); save(); } });
+$('spot').addEventListener('change', () => { const v = parseFloat($('spot').value); if (v > 0) { S.spot = v; S.spotSrc = 'manual'; if (S.chain) setMsg('Using your price. Option prices are adjusted to it; Refresh brings back the live price.'); repriceAll(); renderLegs(); renderResults(); save(); } });
 $('tabs').addEventListener('click', ev => { const b = ev.target.closest('[data-tab]'); if (b) { S.tab = b.dataset.tab; renderShelf(); } });
 $('search').addEventListener('input', () => { S.search = $('search').value; renderShelf(); });
 $('cards').addEventListener('click', ev => { const b = ev.target.closest('[data-id]'); if (!b) return; S.strat = b.dataset.id; rebuild(); renderShelf(); renderSetup(); renderLegs(); renderResults(); save(); });
@@ -713,7 +762,8 @@ $('sym').value = S.sym;
 syncSettings();
 rebuild(); renderAll(); schedule();
 try { const c = document.querySelector('.card[aria-pressed="true"]'); if (c) c.parentElement.scrollTop = c.offsetTop - c.parentElement.offsetTop - 4; } catch (e) {}
-if (S.src !== 'manual') { loadWatchlist(); loadLive(); }
+if (S.src !== 'manual') loadWatchlist();
+if (S.src !== 'manual' || sheetOn()) loadLive();
 })();
 </script>
 <script>

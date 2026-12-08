@@ -152,7 +152,7 @@ check('real Cboe: expirations', direct.expirations.join() === '2026-11-20,2026-1
 // run the robot script on the same data and compare every quote
 const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'robot-'));
 fs.writeFileSync(path.join(tmp, 'symbols.txt'), 'AAPL\nZZZZ!\n');
-cp.execFileSync('python3', [path.join(__dirname, '..', 'tools', 'fetch_quotes.py'), path.join(tmp, 'symbols.txt'), path.join(tmp, 'out'), '--from-file', 'AAPL=' + path.join(__dirname, 'cboe-aapl-sample.json')], { stdio: 'pipe' });
+cp.execFileSync('python3', [path.join(__dirname, '..', 'tools', 'fetch_quotes.py'), path.join(tmp, 'symbols.txt'), path.join(tmp, 'out'), '--from-file', 'AAPL=' + path.join(__dirname, 'cboe-aapl-sample.json')], { stdio: 'pipe', env: { ...process.env, QUOTE_ROBOT_NOW: '2026-10-19T15:10:23Z' } });
 const robotJson = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'AAPL.json'), 'utf8'));
 const index = JSON.parse(fs.readFileSync(path.join(tmp, 'out', 'index.json'), 'utf8'));
 const viaRobot = E.parseRobot(robotJson);
@@ -193,6 +193,31 @@ fs.rmSync(tmp, { recursive: true, force: true });
 check('repo from Pages URL', E.repoFromLocation({ hostname: 'nivy.github.io', pathname: '/options-calculator/' }) === 'nivy/options-calculator');
 check('repo from user site', E.repoFromLocation({ hostname: 'nivy.github.io', pathname: '/' }) === 'nivy/nivy.github.io');
 check('no repo off GitHub Pages', E.repoFromLocation({ hostname: 'example.com', pathname: '/x/' }) === null);
+
+/* 8. Google Finance prices from the user's Google Sheet (real output captured 8 Dec 2026) */
+const gcsv = fs.readFileSync(path.join(__dirname, 'google-sheet-sample.csv'), 'utf8');
+const gmap = E.parseGoogleSheet(gcsv);
+check('Google sheet: 14 symbols, blank rows skipped', gmap.size === 14, gmap.size);
+check('Google sheet: AAPL price/change/prev close', gmap.get('AAPL').price === 350.72 && gmap.get('AAPL').change === 1.26 && gmap.get('AAPL').prevClose === 349.46);
+check('Google sheet: negative change', gmap.get('TSLA').change === -12.37);
+check('Google sheet: index row keyed by app symbol', gmap.get('SPX').price === 7219.12);
+check('Google sheet: last trade read as New York time (EST)', gmap.get('AAPL').tradeTime.toISOString() === '2026-12-08T16:44:47.000Z', gmap.get('AAPL').tradeTime);
+check('New York time in summer (EDT)', E.fromNewYork('2026-07-08 11:44:47').toISOString() === '2026-07-08T15:44:47.000Z');
+check('CSV: quotes, commas and newlines inside fields', JSON.stringify(E.parseCsv('a,"b,c","d""e"\n"f\ng",h')) === JSON.stringify([['a', 'b,c', 'd"e'], ['f\ng', 'h']]));
+check('sheet id from link', E.sheetIdFrom('https://docs.google.com/spreadsheets/d/1BvzeoX2zPf7-Pu_Sr3eyLcYmR_LBnpKwiQrVCzcYd5I/edit?usp=sharing') === '1BvzeoX2zPf7-Pu_Sr3eyLcYmR_LBnpKwiQrVCzcYd5I');
+check('sheet id rejects junk', E.sheetIdFrom('hello') === null && E.sheetIdFrom('') === null);
+let threw = false; try { E.parseGoogleSheet('"Name","Value"\n"x","1"'); } catch (e) { threw = true; }
+check('sheet without Symbol/Price columns is rejected', threw);
+// Re-anchoring delayed option quotes to a newer stock price
+const Tq = 32 / 365;
+let a0 = E.adjustQuote('C', 13.85, 343.97, 343.97, 340, Tq, 0.036, 0.004);
+check('adjust: same stock price returns the quote mid', near(a0.price, 13.85, 1e-6), a0.price);
+const up = E.adjustQuote('C', 13.85, 343.97, 350, 340, Tq, 0.036, 0.004), dn = E.adjustQuote('P', 8.85, 343.97, 350, 340, Tq, 0.036, 0.004);
+check('adjust: call rises, put falls when the stock rises', up.price > 13.85 && dn.price < 8.85, up.price + ' / ' + dn.price);
+const dlt = E.bs('C', 343.97, 340, Tq, 0.036, 0.004, a0.iv).delta;
+check('adjust: change ≈ delta × move (within gamma effect)', Math.abs((up.price - 13.85) - dlt * 6.03) < 0.5, (up.price - 13.85) + ' vs ' + dlt * 6.03);
+check('adjust: keeps the quote\'s implied volatility', near(up.iv, a0.iv, 1e-12));
+check('adjust: impossible quote returns null', E.adjustQuote('C', 0.001, 343.97, 350, 200, Tq, 0.036, 0.004) === null);
 
 console.log('\nStrategy results (AAPL $255 example, Nov 20 / Dec 18, IV 28%, model prices):');
 console.table(summary.map(s => ({ strategy: s[0], legs: s[1], 'net $': s[2], 'max profit': s[3], 'max loss': s[4], breakevens: s[5], 'chance': s[6] })));
