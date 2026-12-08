@@ -15,6 +15,7 @@ Usage:
 """
 import datetime as dt
 import json
+import os
 import pathlib
 import re
 import sys
@@ -130,6 +131,8 @@ def main(argv):
     out.mkdir(parents=True, exist_ok=True)
     offline = dict(a.split("=", 1) for a in argv[4:]) if len(argv) > 4 and argv[3] == "--from-file" else {}
     now = dt.datetime.now(dt.timezone.utc)
+    if os.environ.get("QUOTE_ROBOT_NOW"):  # tests replay a saved snapshot as of its own date
+        now = dt.datetime.fromisoformat(os.environ["QUOTE_ROBOT_NOW"].replace("Z", "+00:00"))
     done, errors = [], {s: "Not a valid symbol" for s in bad}
     for i, sym in enumerate(symbols):
         try:

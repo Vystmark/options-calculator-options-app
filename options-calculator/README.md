@@ -24,6 +24,17 @@ Choose the source under **Settings**:
 
 Option prices are the midpoint of bid and ask. Each leg shows its bid/ask, implied volatility, delta, open interest and contract code. You can always type your actual fill price into any leg. Your Tradier token is stored only in your own browser and sent only to Tradier.
 
+## Real-time stock prices from Google Finance
+
+Option quotes from Cboe are 15 minutes old. For the **stock price**, the app can also read a Google Sheet that uses Google Finance's `GOOGLEFINANCE` formula. Google's prices are real-time when they refresh, but the sheet refreshes on Google's schedule (see Freshness below).
+
+- **Your sheet:** "Options Calculator – Google Finance prices" in your Google Drive. It is already set in the app; to change it, paste another sheet's link in **Settings → Real-time stock price**. Clear the box to turn it off.
+- **Add a symbol:** type it in column A of the next empty row. The other columns fill in by themselves. For an index, also fill column B with Google's ticker (SPX is `INDEXSP:.INX`, NDX is `INDEXNASDAQ:NDX`, VIX is `INDEXCBOE:VIX`).
+- **Sharing:** the sheet must be shared as **Anyone with the link: Viewer**, or the app can't read it. It contains only public stock prices.
+- **How the app uses it:** when the Google price is newer than the option quotes, the app uses it as the stock price and adjusts each option's price to it. It keeps the volatility the Cboe quote implied and reprices at the new stock price. These legs are marked **Live est.**, and each shows the original quote and the stock price it was taken at. When the Google price is older, the app uses Cboe's price instead.
+- **Freshness:** Google refreshes `GOOGLEFINANCE` values on its own schedule, which can be up to about 20 minutes, and right away when someone opens the sheet. In testing on 8 Dec 2026, opening the sheet brought prices up to within a few minutes; with it closed they stayed unchanged for over 10 minutes. The app shows each price's last-trade time, always uses whichever source is newer (Google or Cboe), and warns when the Google price is more than 20 minutes old during market hours. For guaranteed real-time prices you need a paid, licensed data feed.
+- **Terms:** Google Finance data is provided for personal, informational use. It is fine for your own use but may not be resold or shown to paying users.
+
 ## Strategies
 
 - **Bullish:** long call, short put, cash-secured put, bull call spread, bull put spread, synthetic long, risk reversal, call ratio backspread, poor man's covered call, call diagonal, jade lizard
@@ -68,4 +79,4 @@ For education and planning, not investment advice. Verify prices with your broke
 
 ## Tests
 
-`tests/engine.test.js` checks the engine (run `node tests/engine.test.js`): Black-Scholes prices and Greeks against textbook values (Hull), put-call parity and implied-volatility round trips on 2,000 random cases, every strategy's max profit, max loss and breakevens against an independent brute-force payoff, closed-form results for the classic strategies, calendar pricing, the Cboe and Tradier data parsers, and a real AAPL option chain captured from Cboe on 19 Oct 2026: the quote robot's output matches Cboe quote for quote, the model reprices real contracts within their bid/ask, and an iron condor built from real prices matches a hand calculation.
+`tests/engine.test.js` checks the engine (run `node tests/engine.test.js`): Black-Scholes prices and Greeks against textbook values (Hull), put-call parity and implied-volatility round trips on 2,000 random cases, every strategy's max profit, max loss and breakevens against an independent brute-force payoff, closed-form results for the classic strategies, calendar pricing, the Cboe and Tradier data parsers, and a real AAPL option chain captured from Cboe on 19 Oct 2026: the quote robot's output matches Cboe quote for quote, the model reprices real contracts within their bid/ask, and an iron condor built from real prices matches a hand calculation. Google Finance tests use the real sheet output captured on 8 Dec 2026 and check that quotes re-anchored to a newer stock price keep their implied volatility and move by about delta × the price change.
