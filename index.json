@@ -1,0 +1,22 @@
+{
+ "v": 1,
+ "updated": "2027-01-02T01:43:24.897108Z",
+ "symbols": [
+  "AAPL",
+  "MSFT",
+  "NVDA",
+  "AMZN",
+  "GOOGL",
+  "META",
+  "TSLA",
+  "SPY",
+  "QQQ",
+  "IWM",
+  "SPCX",
+  "VECO",
+  "SCHD",
+  "SPX"
+ ],
+ "errors": {},
+ "source": "Cboe delayed quotes (15-minute delay)"
+}
